@@ -19,6 +19,8 @@
 # Basic, which would send the admin password in clear), once per connection. The setup page writes the
 # key (STREAM_KEY_FILE); see the Auth class. Connections from the camera itself (127.x) don't sign in.
 # Writes /run/vaidk/rtsp.status, and /run/vaidk/streaming while every stream is flowing.
+# H.264 keyframes: the camera's encoder numbers them (idr_pic_id) past the standard's limit after about
+# 19 hours, which hardware decoders reject, so they go out renumbered modulo 65536 (renumber_idr).
 #
 # usage: rtspd.py [SOCKET [MAIN_PORT [SUB_PORT]]]
 # A second instance (for tests) also needs RTSP_STATUS and RTSP_STREAMING, so it leaves the real status alone.
@@ -48,6 +50,7 @@ SHADOW_FILE = "/etc/shadow"
 
 MAX_CLIENTS = 8
 MAX_PAYLOAD = 1400              # RTP payload bytes per packet
+IDR_PIC_ID_LIMIT = 65536        # H.264 allows idr_pic_id 0-65535
 CLIENT_BACKLOG = 4 << 20        # disconnect clients that fall this far behind
 STALE_AFTER = 5.0               # a stream counts as stopped after this long without frames
 SR_INTERVAL = 2.0               # RTCP sender reports let players line audio up with video
@@ -119,6 +122,174 @@ def split_annexb(data):
     return nals
 
 
+def unescape_nal(nal, limit):
+    """The RBSP of nal[1:limit] (the payload without emulation-prevention bytes), and for each of its
+    bytes, its index in nal."""
+    out, where, zeros = bytearray(), [], 0
+    for i in range(1, min(len(nal), limit)):
+        b = nal[i]
+        if zeros >= 2 and b == 3:
+            zeros = 0
+            continue
+        out.append(b)
+        where.append(i)
+        zeros = zeros + 1 if b == 0 else 0
+    return out, where
+
+
+def escape_rbsp(rbsp):
+    """Adds emulation-prevention bytes, so that no start code appears inside a NAL."""
+    out, zeros = bytearray(), 0
+    for b in rbsp:
+        if zeros >= 2 and b <= 3:
+            out.append(3)
+            zeros = 0
+        out.append(b)
+        zeros = zeros + 1 if b == 0 else 0
+    return bytes(out)
+
+
+class Bits:
+    """Reads an RBSP bit by bit, including H.264's Exp-Golomb codes."""
+
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def u(self, n):
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | ((self.data[self.pos >> 3] >> (7 - (self.pos & 7))) & 1)
+            self.pos += 1
+        return v
+
+    def ue(self):
+        zeros = 0
+        while not self.u(1):
+            zeros += 1
+            if zeros > 32:
+                raise ValueError("bad Exp-Golomb code")
+        return (1 << zeros) - 1 + self.u(zeros)
+
+    def se(self):
+        k = self.ue()
+        return (k + 1) // 2 if k & 1 else -(k // 2)
+
+
+def h264_slice_format(sps, pps):
+    """The SPS and PPS fields that an IDR slice header's layout depends on, or None when renumber_idr
+    can't handle them (CAVLC, slice groups) or they don't parse."""
+    try:
+        r = Bits(unescape_nal(sps, len(sps))[0])
+        profile = r.u(8)
+        r.u(16)                                         # constraint flags, level
+        f = {"sps_id": r.ue(), "colour_plane": 0, "poc_lsb_bits": 0, "poc_zero": 1}
+        if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+            chroma = r.ue()
+            if chroma == 3:
+                f["colour_plane"] = r.u(1)
+            r.ue(), r.ue(), r.u(1)                      # bit depths, qpprime_y_zero_transform_bypass_flag
+            if r.u(1):                                  # seq_scaling_matrix_present_flag
+                for i in range(12 if chroma == 3 else 8):
+                    if r.u(1):
+                        last = scale = 8
+                        for _ in range(16 if i < 6 else 64):
+                            if scale:
+                                scale = (last + r.se()) % 256
+                            last = scale or last
+        f["frame_num_bits"] = r.ue() + 4
+        f["poc_type"] = r.ue()
+        if f["poc_type"] == 0:
+            f["poc_lsb_bits"] = r.ue() + 4
+        elif f["poc_type"] == 1:
+            f["poc_zero"] = r.u(1)
+            r.se(), r.se()
+            for _ in range(r.ue()):
+                r.se()
+        r.ue(), r.u(1), r.ue(), r.ue()                  # reference frames, gaps allowed, width, height
+        f["frame_mbs_only"] = r.u(1)
+        r = Bits(unescape_nal(pps, len(pps))[0])
+        f["pps_id"] = r.ue()
+        if r.ue() != f["sps_id"] or not r.u(1):         # this SPS; CABAC (CAVLC slice data isn't byte-aligned)
+            return None
+        f["poc_bottom"] = r.u(1)                        # bottom_field_pic_order_in_frame_present_flag
+        if r.ue():                                      # slice groups
+            return None
+        r.ue(), r.ue(), r.u(1), r.u(2)                  # reference index defaults, weighted prediction
+        r.se(), r.se(), r.se()                          # initial QP and QS, chroma QP offset
+        f["deblocking"] = r.u(1)
+        r.u(1)                                          # constrained_intra_pred_flag
+        f["redundant"] = r.u(1)
+        return f
+    except (IndexError, ValueError):
+        return None
+
+
+def renumber_idr(nal, f):
+    """H.264 limits idr_pic_id to 0-65535, but the camera's encoder counts it up by one per keyframe from
+    0 and never wraps, so after about 19 hours every keyframe is out of range: FFmpeg only warns, but
+    Chromium's and GStreamer's hardware decoders reject the keyframe. Returns the IDR slice with the
+    count modulo 65536 (consecutive keyframes still differ), or nal itself when its number is in range
+    or its header doesn't parse with f (from h264_slice_format). Only the slice header changes: with
+    CABAC the slice data starts byte-aligned after it, so the rest of the NAL is reused as it is."""
+    rbsp, where = unescape_nal(nal, 64)
+    r = Bits(rbsp)
+    try:
+        r.ue()                                          # first_mb_in_slice
+        if r.ue() % 5 != 2 or r.ue() != f["pps_id"]:    # an I slice that uses this PPS
+            return nal
+        if f["colour_plane"]:
+            r.u(2)
+        r.u(f["frame_num_bits"])
+        field = 0
+        if not f["frame_mbs_only"]:
+            field = r.u(1)
+            if field:
+                r.u(1)
+        start = r.pos
+        value = r.ue()
+        if value < IDR_PIC_ID_LIMIT:
+            return nal
+        stop = r.pos
+        if f["poc_type"] == 0:
+            r.u(f["poc_lsb_bits"])
+            if f["poc_bottom"] and not field:
+                r.se()
+        elif f["poc_type"] == 1 and not f["poc_zero"]:
+            r.se()
+            if f["poc_bottom"] and not field:
+                r.se()
+        if f["redundant"]:
+            r.ue()
+        if nal[0] & 0x60:                               # dec_ref_pic_marking of an IDR slice
+            r.u(2)
+        r.se()                                          # slice_qp_delta
+        if f["deblocking"] and r.ue() != 1:
+            r.se(), r.se()
+        end = r.pos
+        pad = -end % 8
+        if r.u(pad) != (1 << pad) - 1:                  # cabac_alignment_one_bit: a check on the parse
+            return nal
+    except (IndexError, ValueError):
+        return nal
+    data = (end + pad) >> 3                             # where the slice data starts
+    # Reuse the NAL from a byte that follows a nonzero one: its emulation prevention holds from there.
+    keep = data + 1
+    while keep < len(rbsp) and rbsp[keep - 1] == 0:
+        keep += 1
+    if keep >= len(rbsp):
+        return nal
+    old = int.from_bytes(bytes(rbsp[:data]), "big")
+    bits = lambda a, b: (old >> (data * 8 - b)) & ((1 << (b - a)) - 1)
+    code = value % IDR_PIC_ID_LIMIT + 1                 # Exp-Golomb: zeros, then the code
+    size = 2 * code.bit_length() - 1
+    head = ((bits(0, start) << size | code) << (end - stop)) | bits(stop, end)
+    length = start + size + end - stop
+    pad = -length % 8
+    head = head << pad | ((1 << pad) - 1)
+    rest = head.to_bytes((length + pad) >> 3, "big") + bytes(rbsp[data:keep])
+    return nal[:1] + escape_rbsp(rest) + nal[where[keep]:]
+
+
 def rtp_header(marker, pt, seq, ts, ssrc):
     return struct.pack(">BBHII", 0x80, pt | (0x80 if marker else 0), seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc)
 
@@ -145,6 +316,9 @@ class Stream:
         self.enabled = False        # announced by the camera program
         self.vcodec = None          # "H264" or "H265"
         self.params = {}            # NAL type -> latest VPS/SPS/PPS
+        self.slice_format_of = self.slice_format = None     # (SPS, PPS) and h264_slice_format of them
+        self.renumbering = False    # keyframe numbers have passed 65535 since the camera program started
+        self.renumbered = 0         # keyframes renumbered since the server started
         self.audio_expected = False
         self.acfg = None            # (ADTS profile, sampling index, channels)
         self.rate = 0
@@ -184,6 +358,7 @@ class Stream:
 
     def camera_lost(self):
         self.last_mt = None
+        self.renumbering = False
         self.reset_audio_timing()
         for c in self.clients():
             c.vstarted = False
@@ -247,6 +422,8 @@ class Stream:
                 self.params[t] = nal
             if (16 <= t <= 23) if h265 else t == 5:
                 key = True
+                if not h265:
+                    nal = self.renumber(nal)
             have.add(t)
             au.append(nal)
         if not au:
@@ -281,6 +458,25 @@ class Stream:
                 pos += step
                 pkts.append(self.video_packet(head + bytes((fu | flags,)) + chunk, rtp_ts, i == last and pos >= size))
         self.deliver(True, pkts, key)
+
+    def renumber(self, nal):
+        """An H.264 IDR slice with its idr_pic_id in range (renumber_idr)."""
+        sps, pps = self.params.get(7), self.params.get(8)
+        if sps is None or pps is None:
+            return nal
+        if self.slice_format_of != (sps, pps):
+            self.slice_format_of, self.slice_format = (sps, pps), h264_slice_format(sps, pps)
+            if self.slice_format is None:
+                log("%s stream: can't renumber keyframes with these parameter sets" % self.name)
+        if self.slice_format is None:
+            return nal
+        fixed = renumber_idr(nal, self.slice_format)
+        if fixed is not nal:
+            self.renumbered += 1
+            if not self.renumbering:
+                self.renumbering = True
+                log("%s stream: the camera's keyframe numbers passed 65535; renumbering them" % self.name)
+        return fixed
 
     def video_packet(self, payload, ts, marker):
         self.vseq = (self.vseq + 1) & 0xFFFF
@@ -1024,6 +1220,7 @@ def write_status(t):
              "audio_latency_ms=%d" % ((main.a_base or 0) * 1000),
              "clients=%d" % sum(1 for c in clients.values() if c.playing and not c.local),
              "main_viewers=" + viewers(main), "sub_viewers=" + viewers(sub),
+             "main_renumbered=%d" % main.renumbered, "sub_renumbered=%d" % sub.renumbered,
              "auth=%s" % (auth.state or "locked"), "auth_reason=%s" % auth.reason]
     try:
         with open(STATUS_FILE + ".tmp", "w") as f:

@@ -365,6 +365,7 @@ tested.
 | Adding a track while another runs stalls the running one | Creates every track before starting any session |
 | A 320x180 video track made `qmmf-server` crash | The setup page offers 640x360 and up only |
 | Audio timestamps advance 16 times too slowly after the first frame | Sends them unchanged; the RTSP server times audio by its sample count |
+| The H.264 encoder numbers each keyframe (`idr_pic_id`) from 0 when the camera program starts and doesn't wrap at the standard's 65,535: after about 19 hours at 30 fps (22 hours on a 5 fps stream) every keyframe is out of range, which Chrome's, Edge's and GStreamer's hardware decoders reject | Sends the frames unchanged; the RTSP server renumbers those keyframes ([keyframe numbers](../device/rtsp/README.md#how-it-works)) |
 | Capture timestamps match `CLOCK_MONOTONIC` when the camera starts, then run at the hardware clock's rate, so they drift from `CLOCK_MONOTONIC` whenever NTP slews it (by 353 ms in the first minutes after one boot) | Stamps arrivals with `CLOCK_MONOTONIC_RAW`, which runs at the same rate, and reports the offset between the two clocks at start (`clock=`) |
 | The first audio buffer is the AudioSpecificConfig, flagged as codec configuration | Passed on with flag `2` |
 | The vendor media server holds the microphone during its start-up calibration | `camd.sh` waits for it before starting the program |

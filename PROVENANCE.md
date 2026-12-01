@@ -206,6 +206,9 @@ the camera, so the client had to be C++ built for the camera:
   doesn't follow: it runs at the hardware clock's rate.
 - **Wi-Fi loses packets**, and a 1080p keyframe is over a hundred RTP packets. One lost packet
   corrupts the picture until the next keyframe.
+- **Keyframe numbers out of range.** The camera's encoder numbers keyframes past H.264's limit of
+  65,535 after about 19 hours. Found after two weeks of streaming, from 245,000 warnings in Frigate's
+  log: one for every keyframe of the sub stream over 3.4 days.
 
 **What the add-on does.** `rtspd.py` is a small RTSP server written against what the camera's Python
 has: `_socket`, `select.epoll`, `struct`, `binascii` and `re`, in one event loop
@@ -230,6 +233,7 @@ has: `_socket`, `select.epoll`, `struct`, `binascii` and `re`, in one event loop
 | One stalled player would hold up the others | It is disconnected once it falls more than 4 MB behind |
 | A player can't follow a change of codec, resolution or audio format mid-stream | Players are disconnected on such a change, so they reconnect and read the new description |
 | Audio checked against the system clock gets "corrected" away from the video whenever chrony slews that clock: in a test, a 400 ms slew put the audio 400 ms behind | Arrival times are measured on `CLOCK_MONOTONIC_RAW`, which runs at the capture clock's rate, and `vaidk-camd` reports the offset between the two when the camera starts |
+| The encoder's keyframe numbers (`idr_pic_id`) pass 65,535 after about 19 hours. FFmpeg warns on every keyframe; Edge's hardware decoder rejects them and falls back to software decoding, or stops with a decode error when the number passes the limit mid-playback | The server renumbers those keyframes modulo 65,536, rewriting only the slice header; the picture data, byte-aligned after it, goes out unchanged ([keyframe numbers](device/rtsp/README.md#how-it-works)) |
 
 ## Talk-back, picture and on-screen text
 
@@ -614,8 +618,15 @@ uses for recording and detection, without a Frigate server.
 | The view and presets through a restart of the ONVIF service, of the camera service, and a reboot | Kept each time; `vaidk-camd` started at the kept view, and after the reboot started only once |
 | The setup page's pan, tilt and zoom forms, posted on the camera | Presets saved, used, updated and deleted, and seen by Frigate's request; bad names and tokens and a 17th preset refused. Off showed the whole picture (r 1.00 against it, 0.12 at 2x before); on brought the view and presets back |
 | The Frigate 0.18 server again, with the snippet's `onvif` part added in its configuration and applied without a restart; Frigate's commands sent over its websocket API, as its live view sends them | Frigate listed all six controls and the camera's preset. Its zoom, pan, tilt, click-to-move and preset commands each moved the view on the camera as expected, with no ONVIF warnings in Frigate's log |
+| Keyframe numbers on the live streams, after two weeks of streaming | Both streams' numbers counted up by one per keyframe from 0 when the camera program started. Frigate's FFmpeg had logged `idr_pic_id is invalid` for every keyframe of the sub stream over 3.4 days: 245,585 warnings, for about 245,900 keyframes |
+| 12-s clips from both streams with keyframe numbers set past 65,535 (by a separate, slower rewrite of whole keyframes), played in Edge 158 with hardware decoding | Out of range from the start: the hardware decoder failed and Edge switched to software decoding. Passing 65,535 mid-clip: playback stopped with a decode error after 4 s, on both streams |
+| The same clips renumbered by the server's code, in Edge and FFmpeg | Byte-identical to the slower rewrite, numbered 65,533, 65,534, 65,535, 0, 1 and on; every frame played on the hardware decoder, and FFmpeg gave no warnings |
+| The renumbering on the camera's Python 3.5, against the slower rewrite: 20 numbers from 0 to 2^32−2 on keyframes from both streams, 111 crafted starts of the picture data per stream (zero bytes, start codes, escape bytes), deblocking control on and off, then through the server's frame handling to RTP packets | 31 of 31 checks passed, with every padding of 0 to 7 bits covered. 0.4 ms per renumbered keyframe, 0.2 ms to check one in range |
+| The server with renumbering, installed on the camera | Frigate back on both streams within 10 s; keyframes in range went out untouched (main 29.2 fps, sub 5.1 fps, no decoder warnings) |
 
 Not tested yet:
+- A live crossing of 65,535 through the installed server, which comes about 19 hours after the
+  camera program starts. Renumbering was tested with clips from the camera's streams.
 - Talk-back from a browser through Frigate or Home Assistant. It was tested with a client that
   follows go2rtc's RTSP code.
 - Home Assistant's own pan, tilt and zoom controls. Its ONVIF code was replayed against the camera

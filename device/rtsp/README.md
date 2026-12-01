@@ -35,6 +35,16 @@ that signs in with the admin account ([Stream sign-in](#stream-sign-in)).
   larger than 1400 bytes. Access unit delimiters and filler data are dropped, and the parameter sets
   are put in front of every keyframe that lacks them. Audio: RFC 3640 `AAC-hbr`, one AAC frame per
   packet.
+- **Keyframe numbers.** H.264 numbers each keyframe (`idr_pic_id`) from 0 to 65,535, but the camera's
+  encoder counts on by one per keyframe from the moment the camera program starts and never wraps.
+  After about 19 hours (22 on the sub stream) every keyframe would be out of range: FFmpeg, and so
+  Frigate, VLC and Home Assistant, only warns (`idr_pic_id is invalid`), but the hardware decoders in
+  Chrome and Edge reject such a keyframe. Playback then falls back to the processor, or stops with a
+  decode error if the number passes 65,535 while someone watches; GStreamer's hardware decoders
+  stop. So the server sends those keyframes numbered modulo 65,536, which keeps consecutive keyframes
+  apart. Only the keyframe's slice header is rewritten: the encoder uses CABAC, so the picture data
+  after the header starts on a byte boundary and goes out unchanged. That costs about 0.4 ms per
+  keyframe. Keyframes in range go out untouched; H.265 has no such number.
 - **Joining.** A new player gets video from the next keyframe (about one per `KEYFRAME_SECONDS`, 1 s
   by default) and audio from the same moment.
 - **Slow players.** A player that falls more than 4 MB behind is disconnected rather than allowed to
@@ -160,6 +170,7 @@ speaker. The setup page doesn't offer this.
 | `audio_latency_ms` | Steady-state delay of the audio behind its capture time |
 | `clients` | Players currently connected from the network |
 | `main_viewers`, `sub_viewers` | The address of each of those players, once per connection (the setup page's **Players** and **Stream viewers**) |
+| `main_renumbered`, `sub_renumbered` | Keyframes sent with a corrected number since the server started ([keyframe numbers](#how-it-works)): `0` until the camera program has run about 19 hours |
 | `auth` | Stream sign-in: `on`, `off` or `locked` |
 | `auth_reason` | Why the streams are locked ([above](#stream-sign-in)); empty otherwise |
 
@@ -196,7 +207,9 @@ ffprobe -rtsp_transport tcp rtsp://<user>:<password>@<camera-ip>:8900/live   # f
 `stream sign-in: on, as <user>` or `the streams are locked: <why>`; `wrong stream password from
 <address>`, `<address> didn't sign in within 15 s` and `<address> gave its place to a newcomer: it
 hadn't signed in` at most every 10 s per address; and `too many failed stream sign-ins from
-<address>` when it refuses one.
+<address>` when it refuses one. `main stream: the camera's keyframe numbers passed 65535; renumbering
+them` (or `sub stream: ...`) appears once per camera-program run, when renumbering starts, and
+`can't renumber keyframes with these parameter sets` if the encoder's settings ever rule it out.
 
 ## Why Python, and how
 

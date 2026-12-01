@@ -129,7 +129,9 @@ flowchart LR
   ([the media socket](camd/README.md#output-the-media-socket)).
 - **`rtspd.py`** packs the frames into RTP inside each player's RTSP connection (TCP only), for up to
   8 players ([how it works](device/rtsp/README.md#how-it-works)), once each connection has signed in
-  with the admin account ([stream sign-in](device/rtsp/README.md#stream-sign-in)).
+  with the admin account ([stream sign-in](device/rtsp/README.md#stream-sign-in)). It also renumbers
+  H.264 keyframes once the encoder has numbered them past the standard's limit, which it does after
+  about 19 hours.
 - **Each side restarts on its own.** If the camera pipeline stalls, `vaidk-camd` exits and systemd
   starts a fresh camera session; `rtspd.py` keeps the players connected meanwhile, and they carry on
   at the next keyframe. If `rtspd.py` restarts, the players reconnect.
