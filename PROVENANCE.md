@@ -623,10 +623,9 @@ uses for recording and detection, without a Frigate server.
 | The same clips renumbered by the server's code, in Edge and FFmpeg | Byte-identical to the slower rewrite, numbered 65,533, 65,534, 65,535, 0, 1 and on; every frame played on the hardware decoder, and FFmpeg gave no warnings |
 | The renumbering on the camera's Python 3.5, against the slower rewrite: 20 numbers from 0 to 2^32−2 on keyframes from both streams, 111 crafted starts of the picture data per stream (zero bytes, start codes, escape bytes), deblocking control on and off, then through the server's frame handling to RTP packets | 31 of 31 checks passed, with every padding of 0 to 7 bits covered. 0.4 ms per renumbered keyframe, 0.2 ms to check one in range |
 | The server with renumbering, installed on the camera | Frigate back on both streams within 10 s; keyframes in range went out untouched (main 29.2 fps, sub 5.1 fps, no decoder warnings) |
+| The live crossing through the installed server, the next morning. The camera program had run for nearly 24 hours without a restart, so both streams had passed 65,535: main after about 19 hours, sub after about 22 | By then 15,475 main and 5,871 sub keyframes had been renumbered. The counts rose by 711 and 627 over the next 753 s: one per keyframe. Players saw numbers 15,506 and on (main) and 5,909 and on (sub), one apart. FFmpeg decoding Frigate's restreams for 60 s each (58 main and 55 sub keyframes) gave no warnings. In Edge, both streams played through Frigate's live path (go2rtc MSE), as did Frigate's own live page, on the hardware decoder throughout (main 1080p at 29 fps, sub at 5 fps) with no media errors. Frigate's log had nothing after its reconnect when the server was installed |
 
 Not tested yet:
-- A live crossing of 65,535 through the installed server, which comes about 19 hours after the
-  camera program starts. Renumbering was tested with clips from the camera's streams.
 - Talk-back from a browser through Frigate or Home Assistant. It was tested with a client that
   follows go2rtc's RTSP code.
 - Home Assistant's own pan, tilt and zoom controls. Its ONVIF code was replayed against the camera
